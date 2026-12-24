@@ -1,0 +1,26 @@
+name: Stairs Watch
+version: "1.0.0"
+slug: stairs_watch
+description: Wakes on an MQTT trigger, watches the camera for a few seconds and reports who comes down
+url: https://github.com/idozuck/ha-stairs-watch
+image: ghcr.io/idozuck/ha-stairs-watch
+arch:
+  - aarch64
+startup: application
+boot: auto
+init: false
+services:
+  - mqtt:need
+map:
+  - type: media
+    read_only: false
+options:
+  camera_url: ""
+  window: 10
+  extra: 6
+  threshold: 0.45
+schema:
+  camera_url: password
+  window: int(3,30)
+  extra: int(0,20)
+  threshold: float(0.2,0.9)
