@@ -10,8 +10,10 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - run: echo "V=$(sed -n 's/^version: "\(.*\)"/\1/p' stairs_watch/config.yaml)" >> "$GITHUB_ENV"
+      - run: |
+          echo "V=$(sed -n 's/^version: "\(.*\)"/\1/p' stairs_watch/config.yaml)" >> "$GITHUB_ENV"
       - run: docker build -t ghcr.io/idozuck/ha-stairs-watch:$V stairs_watch
-      - run: docker image inspect -f '{{.Size}} {{.Architecture}}' ghcr.io/idozuck/ha-stairs-watch:$V
+      - run: |
+          docker image inspect -f 'SIZE={{.Size}} {{.Architecture}}' ghcr.io/idozuck/ha-stairs-watch:$V
       - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
       - run: docker push ghcr.io/idozuck/ha-stairs-watch:$V
