@@ -1,5 +1,5 @@
 name: Stairs Watch
-version: "1.0.0"
+version: "1.0.1"
 slug: stairs_watch
 description: Wakes on an MQTT trigger, watches the camera for a few seconds and reports who comes down
 url: https://github.com/idozuck/ha-stairs-watch

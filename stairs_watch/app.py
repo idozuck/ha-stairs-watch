@@ -13,6 +13,7 @@ os.environ.setdefault(
     "rtsp_transport;tcp|fflags;nobuffer|analyzeduration;500000|probesize;200000",
 )
 import cv2  # noqa: E402
+import numpy as np  # noqa: E402
 
 from detector import PersonDetector  # noqa: E402
 from direction import DirectionTracker  # noqa: E402
@@ -21,6 +22,7 @@ TRIGGER, RESULT, STATUS = "stairs_watch/trigger", "stairs_watch/result", "stairs
 MEDIA = Path("/media/stairs-watch")
 KEEP_IMAGES = 50
 MAX_TRIGGER_AGE = 5
+MIN_MOVED = 0.05
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 
 
@@ -62,9 +64,40 @@ class LatestFrame:
         self.thread.join(8)
 
 
-def watch(frames, detector, window, extra, clock=time.monotonic):
+class Motion:
+    """How much of a box changed since the previous analysed frame."""
+
+    def __init__(self):
+        self.previous = self.mask = None
+
+    def update(self, frame):
+        gray = cv2.GaussianBlur(cv2.cvtColor(cv2.resize(frame, (240, 135), interpolation=cv2.INTER_AREA),
+                                             cv2.COLOR_BGR2GRAY), (5, 5), 0)
+        previous, self.previous = self.previous, gray
+        self.mask = None if previous is None else cv2.absdiff(gray, previous) > 14
+        # A light or the infrared filter switching changes nearly everything at once.
+        if self.mask is not None and self.mask.mean() > 0.6:
+            self.mask = None
+
+    def moved(self, box):
+        """Fraction that changed in the middle half of the box's width.
+
+        The middle is used so someone passing beside furniture does not count for it.
+        """
+        if self.mask is None:
+            return 0.0
+        _, x1, y1, x2, y2 = box
+        h, w = self.mask.shape
+        quarter = (x2 - x1) / 4
+        left, right = int((x1 + quarter) * w), int(np.ceil((x2 - quarter) * w))
+        inside = self.mask[int(y1 * h):int(np.ceil(y2 * h)), left:right]
+        return float(inside.mean()) if inside.size else 0.0
+
+
+def watch(frames, detector, window, extra, clock=time.monotonic, motion=None):
     """Return (verdict, frame to show, details)."""
     tracker, shown, number = DirectionTracker(), None, 0
+    motion, ignored = motion or Motion(), 0
     started = clock()
     first_frame = last_seen = None
     verdict, checks = None, 0
@@ -75,10 +108,14 @@ def watch(frames, detector, window, extra, clock=time.monotonic):
             break
         if first_frame is None:
             first_frame = now
-        people = detector(frame)
+        motion.update(frame)
+        found = detector(frame)
+        # Furniture can look like a person in the dark, but it does not move.
+        people = [p for p in found if motion.moved(p) >= MIN_MOVED]
+        ignored += len(found) - len(people)
         checks += 1
         if people:
-            _, _, top, _, bottom = max(people, key=lambda p: p[4] - p[2])
+            _, _, top, _, bottom = max(people, key=lambda p: p[0])
             last_seen, shown = now, frame
             verdict = tracker.add(bottom - top)
         elapsed = clock() - first_frame
@@ -87,7 +124,7 @@ def watch(frames, detector, window, extra, clock=time.monotonic):
             break
     if first_frame is None:
         return "camera_error", None, {"checks": 0}
-    details = {"checks": checks, "heights": tracker.heights,
+    details = {"checks": checks, "heights": tracker.heights, "ignored_static": ignored,
                "first_frame_s": round(first_frame - started, 1), "total_s": round(clock() - started, 1)}
     return verdict or tracker.finish(), shown, details
 
