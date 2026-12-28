@@ -6,6 +6,7 @@ on the way down and shrinks on the way up. Heights are fractions of the frame.
 GROW = 1.18
 SHRINK = 0.85
 NEAR = 0.75
+NEAR_LOOKS = 3
 
 
 class DirectionTracker:
@@ -27,6 +28,11 @@ class DirectionTracker:
             return "down"
         if value <= self.highest * SHRINK:
             return "up"
+        # Close to the camera for several looks without shrinking: already at the bottom,
+        # so there is no need to wait for the window to end.
+        last = self.heights[-NEAR_LOOKS:]
+        if len(last) == NEAR_LOOKS and min(last) >= NEAR and last[-1] >= last[0] * 0.95:
+            return "down"
         self.lowest, self.highest = min(self.lowest, value), max(self.highest, value)
         return None
 

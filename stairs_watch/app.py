@@ -23,40 +23,56 @@ MEDIA = Path("/media/stairs-watch")
 KEEP_IMAGES = 50
 MAX_TRIGGER_AGE = 5
 MIN_MOVED = 0.05
+RECONNECT = 5
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 
 
 class LatestFrame:
-    """Read the stream in a thread and keep only the newest frame."""
+    """Keep the stream open all the time and hold the newest frame.
+
+    Opening the camera costs about 2 s, so it is opened once instead of on every
+    trigger. `older` is a frame from up to about half a second ago, for the motion check.
+    """
 
     def __init__(self, source):
-        self.source, self.frame, self.number, self.failed = source, None, 0, False
+        self.source, self.frame, self.older, self.number, self.failed = source, None, None, 0, False
         self.stopping = threading.Event()
         self.ready = threading.Condition()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
     def _run(self):
-        capture = cv2.VideoCapture()
-        try:
-            opened = capture.open(self.source, cv2.CAP_FFMPEG, [
-                cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 6000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 4000])
-            while opened and not self.stopping.is_set():
-                ok, frame = capture.read()
-                if not ok:
-                    break
+        while not self.stopping.is_set():
+            capture = cv2.VideoCapture()
+            try:
+                # One decoding thread is plenty for the substream and leaves the Pi free.
+                opened = capture.open(self.source, cv2.CAP_FFMPEG, [
+                    cv2.CAP_PROP_OPEN_TIMEOUT_MSEC, 6000, cv2.CAP_PROP_READ_TIMEOUT_MSEC, 4000,
+                    cv2.CAP_PROP_N_THREADS, 1])
+                if opened:
+                    logging.info("Camera stream open.")
+                while opened and not self.stopping.is_set():
+                    ok, frame = capture.read()
+                    if not ok:
+                        break
+                    with self.ready:
+                        if self.number % 8 == 0:
+                            self.older = self.frame
+                        self.frame, self.number, self.failed = frame, self.number + 1, False
+                        self.ready.notify_all()
+            finally:
+                capture.release()
                 with self.ready:
-                    self.frame, self.number = frame, self.number + 1
+                    self.failed, self.frame, self.older = True, None, None
                     self.ready.notify_all()
-        finally:
-            capture.release()
-            with self.ready:
-                self.failed = True
-                self.ready.notify_all()
+            if self.stopping.is_set():
+                break
+            logging.warning("Camera stream lost. Retrying in %s s.", RECONNECT)
+            self.stopping.wait(RECONNECT)
 
     def next(self, after, timeout):
         with self.ready:
-            self.ready.wait_for(lambda: self.number > after or self.failed, timeout)
+            self.ready.wait_for(lambda: self.number > after, timeout)
             return (self.number, self.frame) if self.number > after else (after, None)
 
     def close(self):
@@ -99,6 +115,8 @@ def watch(frames, detector, window, extra, clock=time.monotonic, motion=None):
     tracker, shown, number = DirectionTracker(), None, 0
     motion, ignored = motion or Motion(), 0
     started = clock()
+    if getattr(frames, "older", None) is not None:
+        motion.update(frames.older)  # So the very first frame can already count as moving.
     first_frame = last_seen = None
     verdict, checks = None, 0
     while verdict is None:
@@ -180,6 +198,7 @@ def main():
     cv2.setNumThreads(3)
     detector = PersonDetector(Path(__file__).with_name("nanodet.onnx"), options["threshold"])
     detector(cv2.UMat(270, 480, cv2.CV_8UC3).get())  # Warm up so the first trigger is quick.
+    frames = LatestFrame(source)
     triggers = queue.Queue(maxsize=1)
     while True:
         try:
@@ -193,7 +212,6 @@ def main():
         received = triggers.get()
         if time.monotonic() - received > MAX_TRIGGER_AGE:
             continue
-        frames = LatestFrame(source)
         try:
             verdict, frame, result = watch(frames, detector, options["window"], options["extra"])
             result["direction"] = verdict
@@ -204,7 +222,6 @@ def main():
             result = {"direction": "error", "error": type(exc).__name__}
         client.publish(RESULT, json.dumps(result))
         logging.info("%s", json.dumps(result))
-        frames.close()
 
 
 if __name__ == "__main__":

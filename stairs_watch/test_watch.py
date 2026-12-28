@@ -39,6 +39,8 @@ CASES = {
     "stands at top then comes down": ([.43] * 18 + [.45, .52, .6, .8], "down"),
     "one bad box while standing at top": ([.43, .43, .43, .60, .43, .43] + [N] * 25, "unclear"),
     "camera down": ([], "camera_error"),
+    "down, already close to the camera": ([.95, .97, .96] + [N] * 25, "down"),
+    "up, starting close to the camera": ([.97, .95, .8, .6, .45] + [N] * 25, "up"),
 }
 bad = 0
 for name, (heights, want) in CASES.items():
@@ -74,6 +76,11 @@ for name, heights, want in (("still furniture only", [N] * 30, "nobody"),
     got, _, info = watch(f, f.detect, 10, 6, clock=lambda: f.t, motion=Motion())
     bad += got != want
     print("ok  " if got == want else "FAIL", name, got, info)
+# Someone already close is reported after three looks, not when the window ends.
+got, _, info = run([.95, .97, .96] + [N] * 25)
+fast = got == "down" and info["total_s"] <= 1.5
+bad += not fast
+print("ok  " if fast else "FAIL", "close person decided quickly", info)
 model = Path(__file__).with_name("nanodet.onnx")
 if model.exists():
     assert PersonDetector(model, 0.45)(np.zeros((270, 480, 3), np.uint8)) == []
