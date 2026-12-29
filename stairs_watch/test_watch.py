@@ -84,5 +84,13 @@ print("ok  " if fast else "FAIL", "close person decided quickly", info)
 model = Path(__file__).with_name("nanodet.onnx")
 if model.exists():
     assert PersonDetector(model, 0.45)(np.zeros((270, 480, 3), np.uint8)) == []
-    print("ok   model loads")
+    detector = PersonDetector(model, 0.45)
+    assert detector.net is not detector.square, "Wide detector did not load"
+    assert detector(np.zeros((480, 270, 3), np.uint8)) == []
+    assert detector(np.zeros((270, 480, 3), np.uint8)) == []
+    print("ok   wide and square models load")
+    f = Scene([None] * 30)
+    verdict, _, info = watch(f, detector, 3, 0, clock=lambda: f.t)
+    assert verdict == "nobody" and info["checks"] == 0 and info["skipped"] == 7
+    print("ok   still scene avoids inference and respects deadline")
 sys.exit(bool(bad))

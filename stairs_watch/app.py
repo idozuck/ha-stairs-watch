@@ -119,6 +119,7 @@ def watch(frames, detector, window, extra, clock=time.monotonic, motion=None):
         motion.update(frames.older)  # So the very first frame can already count as moving.
     first_frame = last_seen = None
     verdict, checks = None, 0
+    skipped, inference_s, first_person = 0, 0.0, None
     while verdict is None:
         number, frame = frames.next(number, 7 if first_frame is None else 4)
         now = clock()
@@ -127,13 +128,23 @@ def watch(frames, detector, window, extra, clock=time.monotonic, motion=None):
         if first_frame is None:
             first_frame = now
         motion.update(frame)
-        found = detector(frame)
+        # With an empty/invalid motion mask every box would be rejected.
+        # Retain the window checks below even on a completely still stream.
+        if isinstance(motion, Motion) and (motion.mask is None or not motion.mask.any()):
+            skipped += 1
+            found = []
+        else:
+            before = clock()
+            found = detector(frame)
+            inference_s += clock() - before
         # Furniture can look like a person in the dark, but it does not move.
         people = [p for p in found if motion.moved(p) >= MIN_MOVED]
         ignored += len(found) - len(people)
         checks += 1
         if people:
             _, _, top, _, bottom = max(people, key=lambda p: p[0])
+            if first_person is None:
+                first_person = round(clock() - started, 3)
             last_seen, shown = now, frame
             verdict = tracker.add(bottom - top)
         elapsed = clock() - first_frame
@@ -142,7 +153,8 @@ def watch(frames, detector, window, extra, clock=time.monotonic, motion=None):
             break
     if first_frame is None:
         return "camera_error", None, {"checks": 0}
-    details = {"checks": checks, "heights": tracker.heights, "ignored_static": ignored,
+    details = {"inference_s": round(inference_s, 3), "first_person_s": first_person,
+               "skipped": skipped, "checks": checks - skipped, "heights": tracker.heights, "ignored_static": ignored,
                "first_frame_s": round(first_frame - started, 1), "total_s": round(clock() - started, 1)}
     return verdict or tracker.finish(), shown, details
 
@@ -197,7 +209,8 @@ def main():
     cv2.setLogLevel(0)
     cv2.setNumThreads(3)
     detector = PersonDetector(Path(__file__).with_name("nanodet.onnx"), options["threshold"])
-    detector(cv2.UMat(270, 480, cv2.CV_8UC3).get())  # Warm up so the first trigger is quick.
+    detector(np.zeros((270, 480, 3), np.uint8))  # Warm up so the first trigger is quick.
+    logging.info("Detector input: %s", "416x288" if detector.net is not detector.square else "416x416")
     frames = LatestFrame(source)
     triggers = queue.Queue(maxsize=1)
     while True:
