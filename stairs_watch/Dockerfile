@@ -6,6 +6,7 @@ ADD --checksum=sha256:4b82da9944b88577175ee23a459dce2e26e6e4be573def65b1055dc2d9
     https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/object_detection_nanodet/object_detection_nanodet_2022nov.onnx nanodet.onnx
 COPY app.py detector.py direction.py test_watch.py ./
 RUN python3 -B test_watch.py
-LABEL io.hass.type="addon" io.hass.arch="aarch64" io.hass.version="1.2.0" \
+LABEL io.hass.type="addon" io.hass.arch="aarch64" io.hass.version="1.2.1" \
       org.opencontainers.image.source="https://github.com/idozuck/ha-stairs-watch"
+ENV OPENBLAS_NUM_THREADS=1 MALLOC_ARENA_MAX=2 OMP_NUM_THREADS=2
 ENTRYPOINT ["python3", "-u", "/app/app.py"]

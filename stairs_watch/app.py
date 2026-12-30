@@ -3,20 +3,24 @@ import json
 import logging
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 from urllib.request import Request, urlopen
 
+os.environ.setdefault("OPENCV_LOG_LEVEL", "SILENT")
 os.environ.setdefault(
     "OPENCV_FFMPEG_CAPTURE_OPTIONS",
     "rtsp_transport;tcp|fflags;nobuffer|analyzeduration;500000|probesize;200000",
 )
-import cv2  # noqa: E402
-import numpy as np  # noqa: E402
-
-from detector import PersonDetector  # noqa: E402
-from direction import DirectionTracker  # noqa: E402
+# The idle MQTT listener never imports the vision libraries.
+if __name__ != "__main__" or "--worker" in sys.argv:
+    import cv2
+    import numpy as np
+    from detector import PersonDetector
+    from direction import DirectionTracker
 
 TRIGGER, RESULT, STATUS = "stairs_watch/trigger", "stairs_watch/result", "stairs_watch/status"
 MEDIA = Path("/media/stairs-watch")
@@ -206,12 +210,8 @@ def main():
         logging.warning("camera_url is empty. Fill it in on the Configuration tab.")
         while True:
             time.sleep(3600)
-    cv2.setLogLevel(0)
-    cv2.setNumThreads(3)
-    detector = PersonDetector(Path(__file__).with_name("nanodet.onnx"), options["threshold"])
-    detector(np.zeros((270, 480, 3), np.uint8))  # Warm up so the first trigger is quick.
-    logging.info("Detector input: %s", "416x288" if detector.net is not detector.square else "416x416")
-    frames = LatestFrame(source)
+    if "--worker" in sys.argv:
+        return worker(options, source)
     triggers = queue.Queue(maxsize=1)
     while True:
         try:
@@ -221,20 +221,78 @@ def main():
             logging.warning("MQTT not ready (%s)", type(exc).__name__)
             time.sleep(10)
     logging.info("Idle. Waiting for a motion trigger.")
+    child = None
     while True:
-        received = triggers.get()
+        try:
+            received = triggers.get(timeout=15 if child else None)
+        except queue.Empty:
+            close_worker(child)
+            child = None
+            logging.info("Idle. Released camera and model.")
+            continue
         if time.monotonic() - received > MAX_TRIGGER_AGE:
             continue
         try:
-            verdict, frame, result = watch(frames, detector, options["window"], options["extra"])
+            if child is None or child.poll() is not None:
+                child = subprocess.Popen([sys.executable, "-u", __file__, "--worker"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            timer = threading.Timer(options["window"] + options["extra"] + 20, child.kill)
+            timer.start()
+            try:
+                print(received, file=child.stdin, flush=True)
+                result = json.loads(child.stdout.readline())
+            finally:
+                timer.cancel()
+        except Exception as exc:
+            close_worker(child)
+            child = None
+            logging.warning("Worker unavailable (%s)", type(exc).__name__)
+            result = {"direction": "error", "error": type(exc).__name__}
+        result["trigger_to_result_s"] = round(time.monotonic() - received, 3)
+        client.publish(RESULT, json.dumps(result))
+        logging.info("%s", json.dumps(result))
+
+
+def close_worker(child):
+    if child is None:
+        return
+    if child.poll() is None:
+        child.terminate()
+    try:
+        child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.wait()
+    child.stdin.close()
+    child.stdout.close()
+
+
+def worker(options, source):
+    # Reserve stdout for the result, including when the model falls back.
+    output, sys.stdout = sys.stdout, sys.stderr
+    if hasattr(cv2, 'setLogLevel'):
+        cv2.setLogLevel(0)
+    cv2.setNumThreads(2)
+    frames = LatestFrame(source)
+    detector = None
+
+    def detect(frame):
+        nonlocal detector
+        if detector is None:
+            detector = PersonDetector(Path(__file__).with_name("nanodet.onnx"), options["threshold"])
+        return detector(frame)
+
+    for line in sys.stdin:
+        try:
+            verdict, frame, result = watch(frames, detect, options["window"], options["extra"])
             result["direction"] = verdict
             if verdict == "down":
                 result["image"] = save_image(frame)
+            frame = None
         except Exception as exc:
-            logging.exception("Watch failed")
+            logging.warning("Watch failed (%s)", type(exc).__name__)
             result = {"direction": "error", "error": type(exc).__name__}
-        client.publish(RESULT, json.dumps(result))
-        logging.info("%s", json.dumps(result))
+        print(json.dumps(result), file=output, flush=True)
 
 
 if __name__ == "__main__":
