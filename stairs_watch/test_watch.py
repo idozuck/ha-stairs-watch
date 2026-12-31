@@ -1,96 +1,77 @@
-import sys
+"""Deterministic tests for the exact post-trigger motion window."""
+import unittest
 import numpy as np
-from app import Motion, watch
-from detector import PersonDetector
-from pathlib import Path
+from app import Motion, watch, WINDOW
 
 
-class Fake:
-    """Plays one scripted person height (or None) per 0.5 s."""
-    def __init__(self, heights): self.h, self.t = heights, 0.0
+def scene(x=None, level=40):
+    img = np.full((270, 480, 3), level, np.uint8)
+    if x is not None:
+        img[60:180, x:x+65] = 180
+    return img
+
+
+class FakeFrames:
+    def __init__(self, steps, start=0.0):
+        self.steps, self.t = steps, start
+
     def next(self, after, timeout):
-        if after >= len(self.h): self.t += timeout; return after, None
-        self.t += 0.5
-        return after + 1, (after, self.h[after])
-    def detect(self, frame):
-        return [(0.8, .4, 1 - frame[1], .6, 1.0)] if frame[1] else []
+        if after >= len(self.steps) or self.steps[after][0] > self.t + timeout:
+            self.t += timeout
+            return after, None, None
+        captured, frame = self.steps[after]
+        self.t = max(self.t, captured)
+        return after + 1, frame, captured
 
 
-class Moving:
-    def update(self, frame): pass
-    def moved(self, box): return 1.0
+class WatchTests(unittest.TestCase):
+    def run_watch(self, steps, start=0.0, trigger=0.0):
+        f = FakeFrames(steps, start)
+        return watch(f, trigger, clock=lambda: f.t)
+
+    def test_motion_immediate(self):
+        verdict, frame, stats = self.run_watch([(0.2, scene()), (0.6, scene(120))])
+        self.assertEqual(verdict, "down")
+        self.assertIsNotNone(frame)
+        self.assertLess(stats["total_s"], WINDOW)
+
+    def test_up_or_down_same_result(self):
+        self.assertEqual(self.run_watch([(0.1, scene(150)), (0.4, scene(70))])[0], "down")
+
+    def test_still_scene(self):
+        self.assertEqual(self.run_watch([(i/2, scene(100)) for i in range(1, 11)])[0], "nobody")
+
+    def test_global_light_is_not_motion(self):
+        steps = [(0.1, scene()), (0.3, scene(level=170)), (1.0, scene(level=170))]
+        self.assertEqual(self.run_watch(steps)[0], "nobody")
+
+    def test_camera_unavailable(self):
+        self.assertEqual(self.run_watch([])[0], "camera_error")
+
+    def test_one_frame_is_not_enough(self):
+        self.assertEqual(self.run_watch([(4.8, scene())])[0], "camera_error")
+
+    def test_motion_after_deadline_is_ignored(self):
+        steps = [(0.1, scene()), (4.9, scene()), (5.1, scene(100))]
+        verdict, _, info = self.run_watch(steps)
+        self.assertEqual(verdict, "nobody")
+        self.assertLessEqual(info["total_s"], 5)
+
+    def test_late_worker_does_not_extend_window(self):
+        steps = [(4.4, scene()), (4.9, scene()), (5.2, scene(100))]
+        self.assertEqual(self.run_watch(steps, start=4.0)[0], "nobody")
+
+    def test_pretrigger_frame_not_used_as_baseline(self):
+        steps = [(-0.1, scene()), (0.1, scene(100)), (0.5, scene(100))]
+        self.assertEqual(self.run_watch(steps)[0], "nobody")
+
+    def test_camera_noise(self):
+        rng = np.random.default_rng(8)
+        base = scene(100).astype(np.int16)
+        steps = [(i/5, np.clip(base+rng.integers(-4,5,base.shape),0,255).astype(np.uint8))
+                 for i in range(1, 6)]
+        self.assertEqual(self.run_watch(steps)[0], "nobody")
 
 
-def run(heights):
-    f = Fake(heights)
-    return watch(f, f.detect, 10, 6, clock=lambda: f.t, motion=Moving())
-
-
-N = None
-CASES = {
-    "down normal": ([N, .42, .43, .50, .56, .7, .9], "down"),
-    "down already mid stairs": ([.62, .70, .88, .97], "down"),
-    "down seen only near": ([.95, .97] + [N] * 25, "down"),
-    "down single near frame": ([.92] + [N] * 25, "down"),
-    "up from mid stairs": ([.70, .60, .50, .43] + [N] * 25, "up"),
-    "up from bottom": ([.97, .95, .8, .6, .45] + [N] * 25, "up"),
-    "up, already at top": ([.43, .42] + [N] * 25, "unclear"),
-    "up, already gone": ([N] * 30, "nobody"),
-    "stands at top then comes down": ([.43] * 18 + [.45, .52, .6, .8], "down"),
-    "one bad box while standing at top": ([.43, .43, .43, .60, .43, .43] + [N] * 25, "unclear"),
-    "camera down": ([], "camera_error"),
-    "down, already close to the camera": ([.95, .97, .96] + [N] * 25, "down"),
-    "up, starting close to the camera": ([.97, .95, .8, .6, .45] + [N] * 25, "up"),
-}
-bad = 0
-for name, (heights, want) in CASES.items():
-    got, _, info = run(heights)
-    bad += got != want
-    print("ok  " if got == want else "FAIL", name, got, info)
-
-
-class Scene(Fake):
-    """Real pixels: a still 'mat' the detector always reports, plus an optional walker."""
-    def next(self, after, timeout):
-        n, f = super().next(after, timeout)
-        if f is None: return n, None
-        img = np.full((270, 480, 3), 40, np.uint8)
-        img = np.clip(img + np.random.default_rng(n).integers(-4, 5, img.shape), 0, 255).astype(np.uint8)
-        img[30:, :175] = 90
-        if f[1]:
-            top = int(270 * (1 - f[1])); x = 230 + (n % 2) * 8
-            body = img[top:, x:x + int(80 * f[1]) + 20]
-            stripes = (np.arange(body.shape[0]) // 12 + n) % 2 * 120 + 80  # Limbs and clothes move.
-            body[:] = stripes[:, None, None]
-        self.now = f[1]
-        return n, img
-    def detect(self, frame):
-        mat = [(0.49, 0.0, .03, .37, .99)]
-        return mat + ([(0.45, .46, 1 - self.now, .5 + .2 * self.now, 1.0)] if self.now else [])
-
-
-for name, heights, want in (("still furniture only", [N] * 30, "nobody"),
-                            ("furniture and someone coming down", [N, .42, .45, .52, .6, .75, .9], "down"),
-                            ("furniture and someone going up", [.9, .8, .65, .5, .42] + [N] * 25, "up")):
-    f = Scene(heights)
-    got, _, info = watch(f, f.detect, 10, 6, clock=lambda: f.t, motion=Motion())
-    bad += got != want
-    print("ok  " if got == want else "FAIL", name, got, info)
-# Someone already close is reported after three looks, not when the window ends.
-got, _, info = run([.95, .97, .96] + [N] * 25)
-fast = got == "down" and info["total_s"] <= 1.5
-bad += not fast
-print("ok  " if fast else "FAIL", "close person decided quickly", info)
-model = Path(__file__).with_name("nanodet.onnx")
-if model.exists():
-    assert PersonDetector(model, 0.45)(np.zeros((270, 480, 3), np.uint8)) == []
-    detector = PersonDetector(model, 0.45)
-    assert detector.net is not detector.square, "Wide detector did not load"
-    assert detector(np.zeros((480, 270, 3), np.uint8)) == []
-    assert detector(np.zeros((270, 480, 3), np.uint8)) == []
-    print("ok   wide and square models load")
-    f = Scene([None] * 30)
-    verdict, _, info = watch(f, detector, 3, 0, clock=lambda: f.t)
-    assert verdict == "nobody" and info["checks"] == 0 and info["skipped"] == 7
-    print("ok   still scene avoids inference and respects deadline")
-sys.exit(bool(bad))
+if __name__ == "__main__":
+    unittest.main()

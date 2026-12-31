@@ -19,27 +19,23 @@ os.environ.setdefault(
 if __name__ != "__main__" or "--worker" in sys.argv:
     import cv2
     import numpy as np
-    from detector import PersonDetector
-    from direction import DirectionTracker
 
 TRIGGER, RESULT, STATUS = "stairs_watch/trigger", "stairs_watch/result", "stairs_watch/status"
 MEDIA = Path("/media/stairs-watch")
 KEEP_IMAGES = 50
-MAX_TRIGGER_AGE = 5
-MIN_MOVED = 0.05
+WINDOW = 5.0
+MAX_TRIGGER_AGE = WINDOW
+WORKER_IDLE = 5
+MOTION_MIN_AREA = 100
+MOTION_GLOBAL_LIMIT = 0.60
 RECONNECT = 5
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 
 
 class LatestFrame:
-    """Keep the stream open all the time and hold the newest frame.
-
-    Opening the camera costs about 2 s, so it is opened once instead of on every
-    trigger. `older` is a frame from up to about half a second ago, for the motion check.
-    """
-
+    """Keep only the newest frame and its local receipt timestamp."""
     def __init__(self, source):
-        self.source, self.frame, self.older, self.number, self.failed = source, None, None, 0, False
+        self.source, self.frame, self.number, self.captured_at = source, None, 0, None
         self.stopping = threading.Event()
         self.ready = threading.Condition()
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -60,14 +56,12 @@ class LatestFrame:
                     if not ok:
                         break
                     with self.ready:
-                        if self.number % 8 == 0:
-                            self.older = self.frame
-                        self.frame, self.number, self.failed = frame, self.number + 1, False
+                        self.frame, self.number, self.captured_at = frame, self.number + 1, time.monotonic()
                         self.ready.notify_all()
             finally:
                 capture.release()
                 with self.ready:
-                    self.failed, self.frame, self.older = True, None, None
+                    self.frame, self.captured_at = None, None
                     self.ready.notify_all()
             if self.stopping.is_set():
                 break
@@ -76,8 +70,10 @@ class LatestFrame:
 
     def next(self, after, timeout):
         with self.ready:
-            self.ready.wait_for(lambda: self.number > after, timeout)
-            return (self.number, self.frame) if self.number > after else (after, None)
+            self.ready.wait_for(lambda: self.number > after and self.frame is not None, timeout)
+            if self.number > after and self.frame is not None:
+                return self.number, self.frame, self.captured_at
+            return after, None, None
 
     def close(self):
         self.stopping.set()
@@ -85,82 +81,56 @@ class LatestFrame:
 
 
 class Motion:
-    """How much of a box changed since the previous analysed frame."""
-
+    """Detect a sufficiently large, localized pixel change, without an AI model."""
     def __init__(self):
-        self.previous = self.mask = None
+        self.previous = None
+        self.kernel = np.ones((3, 3), np.uint8)
 
     def update(self, frame):
         gray = cv2.GaussianBlur(cv2.cvtColor(cv2.resize(frame, (240, 135), interpolation=cv2.INTER_AREA),
                                              cv2.COLOR_BGR2GRAY), (5, 5), 0)
         previous, self.previous = self.previous, gray
-        self.mask = None if previous is None else cv2.absdiff(gray, previous) > 14
-        # A light or the infrared filter switching changes nearly everything at once.
-        if self.mask is not None and self.mask.mean() > 0.6:
-            self.mask = None
-
-    def moved(self, box):
-        """Fraction that changed in the middle half of the box's width.
-
-        The middle is used so someone passing beside furniture does not count for it.
-        """
-        if self.mask is None:
-            return 0.0
-        _, x1, y1, x2, y2 = box
-        h, w = self.mask.shape
-        quarter = (x2 - x1) / 4
-        left, right = int((x1 + quarter) * w), int(np.ceil((x2 - quarter) * w))
-        inside = self.mask[int(y1 * h):int(np.ceil(y2 * h)), left:right]
-        return float(inside.mean()) if inside.size else 0.0
+        if previous is None:
+            return 0
+        mask = cv2.threshold(cv2.absdiff(gray, previous), 14, 255, cv2.THRESH_BINARY)[1]
+        # Reject near-global changes such as switching the light or infrared filter.
+        if cv2.countNonZero(mask) > MOTION_GLOBAL_LIMIT * mask.size:
+            return 0
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, self.kernel)
+        count, _, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+        return int(stats[1:, cv2.CC_STAT_AREA].max()) if count > 1 else 0
 
 
-def watch(frames, detector, window, extra, clock=time.monotonic, motion=None):
-    """Return (verdict, frame to show, details)."""
-    tracker, shown, number = DirectionTracker(), None, 0
-    motion, ignored = motion or Motion(), 0
-    started = clock()
-    if getattr(frames, "older", None) is not None:
-        motion.update(frames.older)  # So the very first frame can already count as moving.
-    first_frame = last_seen = None
-    verdict, checks = None, 0
-    skipped, inference_s, first_person = 0, 0.0, None
-    while verdict is None:
-        number, frame = frames.next(number, 7 if first_frame is None else 4)
-        now = clock()
-        if frame is None:
+def watch(frames, received, clock=time.monotonic, motion=None):
+    """A motion trigger opens exactly five seconds, including camera startup."""
+    deadline = received + WINDOW
+    motion = motion or Motion()
+    first_frame = None
+    checks, peak_area, number = 0, 0, 0
+    verdict, shown = "nobody", None
+    while clock() < deadline:
+        number, frame, captured_at = frames.next(number, max(0.0, deadline - clock()))
+        if frame is None or captured_at is None:
+            break
+        # Never use frames received before the sensor trigger or after the deadline.
+        if captured_at < received:
+            continue
+        if captured_at > deadline or clock() > deadline:
             break
         if first_frame is None:
-            first_frame = now
-        motion.update(frame)
-        # With an empty/invalid motion mask every box would be rejected.
-        # Retain the window checks below even on a completely still stream.
-        if isinstance(motion, Motion) and (motion.mask is None or not motion.mask.any()):
-            skipped += 1
-            found = []
-        else:
-            before = clock()
-            found = detector(frame)
-            inference_s += clock() - before
-        # Furniture can look like a person in the dark, but it does not move.
-        people = [p for p in found if motion.moved(p) >= MIN_MOVED]
-        ignored += len(found) - len(people)
+            first_frame = captured_at
+        area = motion.update(frame)
         checks += 1
-        if people:
-            _, _, top, _, bottom = max(people, key=lambda p: p[0])
-            if first_person is None:
-                first_person = round(clock() - started, 3)
-            last_seen, shown = now, frame
-            verdict = tracker.add(bottom - top)
-        elapsed = clock() - first_frame
-        in_view = last_seen is not None and clock() - last_seen < 2
-        if verdict is None and elapsed >= window and not (in_view and elapsed < window + extra):
+        peak_area = max(peak_area, area)
+        if area >= MOTION_MIN_AREA:
+            verdict, shown = "down", frame
             break
-    if first_frame is None:
-        return "camera_error", None, {"checks": 0}
-    details = {"inference_s": round(inference_s, 3), "first_person_s": first_person,
-               "skipped": skipped, "checks": checks - skipped, "heights": tracker.heights, "ignored_static": ignored,
-               "first_frame_s": round(first_frame - started, 1), "total_s": round(clock() - started, 1)}
-    return verdict or tracker.finish(), shown, details
+    if first_frame is None or checks < 2:
+        verdict = "camera_error"
+    details = {"checks": checks, "motion_area": peak_area,
+               "first_frame_s": round(first_frame - received, 3) if first_frame is not None else None,
+               "total_s": round(clock() - received, 3)}
+    return verdict, shown, details
 
 
 def save_image(frame):
@@ -224,11 +194,11 @@ def main():
     child = None
     while True:
         try:
-            received = triggers.get(timeout=15 if child else None)
+            received = triggers.get(timeout=WORKER_IDLE if child else None)
         except queue.Empty:
             close_worker(child)
             child = None
-            logging.info("Idle. Released camera and model.")
+            logging.info("Idle. Released camera.")
             continue
         if time.monotonic() - received > MAX_TRIGGER_AGE:
             continue
@@ -236,7 +206,7 @@ def main():
             if child is None or child.poll() is not None:
                 child = subprocess.Popen([sys.executable, "-u", __file__, "--worker"],
                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-            timer = threading.Timer(options["window"] + options["extra"] + 20, child.kill)
+            timer = threading.Timer(max(0.1, received + WINDOW - time.monotonic()) + 2, child.kill)
             timer.start()
             try:
                 print(received, file=child.stdin, flush=True)
@@ -268,23 +238,15 @@ def close_worker(child):
 
 
 def worker(options, source):
-    # Reserve stdout for the result, including when the model falls back.
+    # Reserve stdout for the result.
     output, sys.stdout = sys.stdout, sys.stderr
     if hasattr(cv2, 'setLogLevel'):
         cv2.setLogLevel(0)
-    cv2.setNumThreads(2)
+    cv2.setNumThreads(1)
     frames = LatestFrame(source)
-    detector = None
-
-    def detect(frame):
-        nonlocal detector
-        if detector is None:
-            detector = PersonDetector(Path(__file__).with_name("nanodet.onnx"), options["threshold"])
-        return detector(frame)
-
     for line in sys.stdin:
         try:
-            verdict, frame, result = watch(frames, detect, options["window"], options["extra"])
+            verdict, frame, result = watch(frames, float(line.strip()))
             result["direction"] = verdict
             if verdict == "down":
                 result["image"] = save_image(frame)
